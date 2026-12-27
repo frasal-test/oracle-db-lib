@@ -76,6 +76,7 @@ To check the connection to your own database, without changing any data, run
 ## ⚙️ Environment Configuration (.env)
 
 The library automatically loads configuration values from a `.env` file located in your project directory.
+The file is only read: `os.environ` is not changed, and variables already set there win over the file.
 Start from [.env-example](.env-example), and never commit your `.env` or your wallet:
 
 ```bash
@@ -495,6 +496,7 @@ There is no need to move to `AsyncOracleDBLib`, or to rewrite code that works.
 | **`update()` keeps apart** a column used in both `data` and `where_params`. v1 wrote the WHERE value | Nothing, unless the code worked around it |
 | **Settings moved to `db.config`** | `db.db_user` is `db.config.user`, `db.min_pool_size` is `db.config.min_pool_size`, and so on |
 | **`DB_WALLET_DIR` has no default** | Set it if you use mTLS |
+| **Importing the library does not change `os.environ`** (since 2.0.1). v1 copied the whole `.env` file into it | If your application reads its own variables from `.env`, call `load_dotenv()` itself |
 
 ---
 

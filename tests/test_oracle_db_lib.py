@@ -7,6 +7,10 @@ validation are the real ones.
 import asyncio
 import inspect
 import logging
+import os
+import shutil
+import subprocess
+import sys
 
 import oracledb
 import pytest
@@ -148,6 +152,8 @@ class FakeServer:
 def clean_env(monkeypatch):
     for variable, _ in lib._ENV_FIELDS.values():
         monkeypatch.delenv(variable, raising=False)
+    # Ignore the developer's own .env file
+    monkeypatch.setattr(lib, "_default_env", dict)
 
 
 @pytest.fixture
@@ -192,6 +198,49 @@ def test_environment_and_precedence(monkeypatch, tmp_path):
     config = OracleDBConfig.from_env(env_file, max_pool_size=7)
     assert (config.user, config.max_pool_size, config.port) == ("file", 7, 1522)
     assert config.fetch_decimals is True
+
+
+def test_two_files_in_one_process(tmp_path):
+    for name in ("alice", "bob"):
+        (tmp_path / f"{name}.env").write_text(f"DB_USER={name}\nDB_PASSWORD=p\n")
+    before = dict(os.environ)
+    users = [OracleDBConfig.from_env(tmp_path / f"{name}.env").user for name in ("alice", "bob")]
+    assert users == ["alice", "bob"]
+    assert dict(os.environ) == before
+
+
+def _run_copy(tmp_path, module_env, cwd_env, **variables):
+    """Import a copy of the library in a new process; return user, host, port."""
+    app, cwd = tmp_path / "app", tmp_path / "cwd"
+    app.mkdir()
+    cwd.mkdir()
+    shutil.copy(lib.__file__, app)
+    (app / "main.py").write_text(
+        "import os\n"
+        "before = dict(os.environ)\n"
+        "from oracle_db_lib import OracleDBConfig\n"
+        "assert dict(os.environ) == before, 'changed by the import'\n"
+        "c = OracleDBConfig.from_env()\n"
+        "assert dict(os.environ) == before, 'changed by from_env()'\n"
+        "print(c.user, c.host, c.port)\n")
+    if module_env:
+        (app / ".env").write_text(module_env)
+    if cwd_env:
+        (cwd / ".env").write_text(cwd_env)
+    result = subprocess.run([sys.executable, str(app / "main.py")], cwd=cwd, text=True,
+                            capture_output=True, env={**os.environ, **variables})
+    assert result.returncode == 0, result.stderr
+    return result.stdout.split()
+
+
+def test_default_env_file_leaves_the_environment_alone(tmp_path):
+    found = _run_copy(tmp_path, "DB_USER=module\nDB_PASSWORD=p\nDB_PORT=1\n",
+                      "DB_USER=cwd\nDB_HOST=cwd\n", DB_PORT="2")
+    assert found == ["module", "cwd", "2"]
+
+
+def test_default_env_file_in_the_working_directory(tmp_path):
+    assert _run_copy(tmp_path, None, "DB_USER=cwd\nDB_PASSWORD=p\n") == ["cwd", "None", "1522"]
 
 
 def test_config_errors(monkeypatch):

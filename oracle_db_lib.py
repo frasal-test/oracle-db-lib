@@ -22,9 +22,9 @@ from typing import Any
 
 # Third-party imports
 import oracledb
-from dotenv import dotenv_values, find_dotenv, load_dotenv
+from dotenv import dotenv_values, find_dotenv
 
-__version__ = "2.0.0"
+__version__ = "2.0.1"
 
 __all__ = [
     "OracleDBConfig",
@@ -37,12 +37,6 @@ __all__ = [
     "OracleDBTimeoutError",
     "OracleDBTransaction",
 ]
-
-# Load environment variables from the .env file next to this module or, when the
-# library is installed with pip, from the working directory. Variables that are
-# already set are never overridden.
-load_dotenv()
-load_dotenv(find_dotenv(usecwd=True))
 
 # A library must not configure the root logger: that belongs to the application
 logger = logging.getLogger(__name__)
@@ -181,6 +175,21 @@ _ENV_FIELDS: dict[str, tuple[str, Any]] = {
 _TOKEN_OPTIONS = {"access_token", "token_auth", "extra_auth_params"}
 
 
+def _default_env() -> dict[str, str]:
+    """
+    Values of the default .env files, read without changing ``os.environ``.
+
+    The file next to this module (or in a parent folder) wins over the one in
+    the working directory, which is what matters when the library is installed
+    with pip.
+    """
+    values: dict[str, str] = {}
+    for path in (find_dotenv(usecwd=True), find_dotenv()):
+        if path:
+            values.update({k: v for k, v in dotenv_values(path).items() if v is not None})
+    return values
+
+
 @dataclass(frozen=True, kw_only=True)
 class OracleDBConfig:
     """
@@ -234,15 +243,17 @@ class OracleDBConfig:
     @classmethod
     def from_env(cls, env_file: str | os.PathLike | None = None, **overrides: Any) -> OracleDBConfig:
         """
-        Build the configuration from environment variables.
+        Build the configuration from environment variables and .env files.
+
+        Files are read without changing ``os.environ``, so several databases
+        can be used in one process. Environment variables win over the default
+        .env file.
 
         Args:
-            env_file: Optional .env file whose values win over the environment.
-                It is read without changing ``os.environ``, so several
-                databases can be used in one process.
+            env_file: Optional .env file whose values win over the environment
             **overrides: Field values that win over everything else
         """
-        env: dict[str, str | None] = dict(os.environ)
+        env: dict[str, str | None] = {**_default_env(), **os.environ}
         if env_file is not None:
             if not os.path.isfile(os.path.expanduser(env_file)):
                 raise OracleDBConfigError(f"Environment file not found: {env_file}")
