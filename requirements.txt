@@ -1,0 +1,6 @@
+oracledb>=26.2.0,<27
+python-dotenv>=1.2.5,<2
+
+# Optional, for fetch_dataframe(output="pandas" or "pyarrow")
+# pandas>=3.0
+# pyarrow>=20.0

@@ -1,0 +1,27 @@
+# Secrets
+.env
+.env.*
+*[Ww]allet*/
+*.p12
+*.pem
+*.sso
+*.sso.lck
+*.p12.lck
+*.jks
+tnsnames.ora
+sqlnet.ora
+ojdbc.properties
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+build/
+dist/
+*.egg-info/
+
+# Local
+.DS_Store
+*.zip

@@ -1,0 +1,163 @@
+Oracle DB Library - Future Enhancements
+==========================================
+
+Done in v2.0 (December 2026)
+----------------------------
+- 1a: OAuth2/IAM token authentication, through pool_options
+- 1b: encrypted TLS connections (v1 used plain TCP)
+- 2a: pool statistics, maximum connection lifetime
+- 2b: statement cache size, global call timeout
+- 3:  health check
+- 4:  specific exception types, connection retries, no retry on wrong credentials
+- 6:  test suite (without a database), read-only connection check
+- 7:  result set pagination
+- 8:  type hints
+- 9:  configuration validation, several configurations in one process
+- Not in the original list: transactions, upsert, streaming, data frames, bulk
+  load, PL/SQL calls, asyncio version
+
+The lists below are the original ones.
+
+1. Security Enhancements
+-----------------------
+a) Password and Credential Management
+- Implement integration with secret management services (e.g., HashiCorp Vault, AWS Secrets Manager)
+- Add password rotation mechanism
+- Implement connection string encryption
+- Add support for OAuth2 authentication
+
+b) Connection Security
+- Implement connection attempt rate limiting
+- Add connection timeout for idle connections
+- Add SSL/TLS version enforcement (minimum TLS 1.2)
+- Add configurable cipher suite options
+- Implement IP address whitelisting
+- Add connection attempt logging
+
+2. Performance Enhancements
+--------------------------
+a) Connection Pool Optimization
+- Add real-time pool monitoring capabilities
+  * Active connections tracking
+  * Connection wait time monitoring
+  * Pool utilization metrics
+- Implement adaptive pool sizing based on workload
+  * Auto-scaling based on usage patterns
+  * Peak load handling
+- Add connection age management
+  * Maximum connection lifetime
+  * Connection refresh strategy
+- Add comprehensive pool statistics collection
+  * Connection usage patterns
+  * Wait time statistics
+  * Pool size optimization metrics
+
+b) Query Performance
+- Implement statement caching
+  * Configurable cache size
+  * Cache hit ratio monitoring
+  * Automatic cache invalidation
+- Add query timeout configuration
+  * Global and per-query timeout settings
+  * Timeout handling strategies
+- Implement query performance metrics collection
+  * Execution time tracking
+  * Resource usage monitoring
+  * Query pattern analysis
+- Add connection labeling for workload routing
+  * Service-level agreement enforcement
+  * Workload segregation
+  * Resource allocation optimization
+
+3. Monitoring and Observability
+------------------------------
+- Add integration with APM (Application Performance Monitoring) tools
+- Implement performance metrics export (Prometheus format)
+- Add detailed logging system
+  * Security events
+  * Performance metrics
+  * Error tracking
+- Add health check endpoints
+- Implement performance dashboard
+
+4. Error Handling and Recovery
+----------------------------
+- Add specific exception types for different error scenarios
+- Implement intelligent retry logic
+  * Exponential backoff
+  * Circuit breaker pattern
+  * Failure threshold handling
+- Add connection recovery mechanisms
+  * Auto-reconnect functionality
+  * Session state recovery
+  * Transaction recovery
+
+5. Documentation Improvements
+---------------------------
+- Add comprehensive performance tuning guide
+  * Pool sizing guidelines
+  * Query optimization tips
+  * Configuration best practices
+- Create security best practices guide
+  * Authentication methods
+  * Encryption options
+  * Audit logging setup
+- Add detailed API documentation
+  * More code examples
+  * Common use cases
+  * Troubleshooting guide
+
+6. Testing Enhancements
+----------------------
+- Add performance benchmark suite
+  * Connection pool tests
+  * Query performance tests
+  * Load testing scenarios
+- Implement security test suite
+  * Penetration testing scripts
+  * Security compliance checks
+  * Vulnerability scanning
+- Add automated load testing
+  * Concurrent connection testing
+  * High availability testing
+  * Failover scenario testing
+
+7. New Features
+--------------
+- Add support for RAC (Real Application Clusters)
+- Implement connection multiplexing
+- Add support for sharding
+- Implement result set pagination
+- Add query builder interface
+- Implement database change notification support
+- Add support for Oracle Advanced Queuing
+
+8. Code Quality and Maintenance
+-----------------------------
+- Implement type hints throughout the codebase
+- Add code quality metrics
+- Implement automated code formatting
+- Add automated dependency updates
+- Implement continuous integration pipeline
+- Add code coverage requirements
+
+9. Configuration Management
+-------------------------
+- Add configuration validation
+- Implement configuration hot reload
+- Add environment-specific configurations
+- Implement configuration templates
+- Add configuration documentation generator
+
+Priority Order for Implementation:
+1. Security enhancements (highest priority)
+2. Performance optimizations
+3. Error handling improvements
+4. Monitoring capabilities
+5. Documentation updates
+6. Testing enhancements
+7. New features
+8. Code quality improvements
+9. Configuration management (can be implemented gradually)
+
+Note: Each enhancement should be implemented with backward compatibility in mind to ensure smooth upgrades for existing users.
