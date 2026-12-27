@@ -5,12 +5,13 @@ High-level, synchronous helpers on top of python-oracledb. The asyncio version
 lives in ``oracle_db_async.py`` and shares configuration, errors and SQL
 generation with this module.
 
-Requires Python 3.10+, oracledb 26.2+ and python-dotenv 1.2.5+.
+Requires Python 3.10+, oracledb 26.2+ and python-dotenv 1.2.4+.
 """
 
 from __future__ import annotations
 
 # Standard library imports
+import decimal
 import logging
 import os
 import re
@@ -24,7 +25,7 @@ from typing import Any
 import oracledb
 from dotenv import dotenv_values, find_dotenv
 
-__version__ = "2.0.1"
+__version__ = "2.1.0"
 
 __all__ = [
     "OracleDBConfig",
@@ -175,6 +176,31 @@ _ENV_FIELDS: dict[str, tuple[str, Any]] = {
 _TOKEN_OPTIONS = {"access_token", "token_auth", "extra_auth_params"}
 
 
+# create_pool() arguments that a connect descriptor can also define
+_DESCRIPTOR_OPTIONS = {"tcp_connect_timeout", "retry_count", "retry_delay"}
+
+_LOB_FETCH_TYPES = {
+    oracledb.DB_TYPE_CLOB: oracledb.DB_TYPE_LONG,
+    oracledb.DB_TYPE_NCLOB: oracledb.DB_TYPE_LONG_NVARCHAR,
+    oracledb.DB_TYPE_BLOB: oracledb.DB_TYPE_LONG_RAW,
+}
+
+
+def _check_wallet_password(wallet_dir: str, password: str | None) -> None:
+    """The password is only needed if the key in the wallet is encrypted."""
+    if password:
+        return
+    try:
+        with open(os.path.join(wallet_dir, "ewallet.pem"), encoding="latin-1") as file:
+            encrypted = "ENCRYPTED" in file.read()
+    except OSError:
+        return  # the driver reports a missing or unreadable wallet
+    if encrypted:
+        raise OracleDBConfigError(
+            "mTLS connection requires DB_WALLET_PASSWORD: the key in the wallet is encrypted"
+        )
+
+
 def _default_env() -> dict[str, str]:
     """
     Values of the default .env files, read without changing ``os.environ``.
@@ -224,10 +250,11 @@ class OracleDBConfig:
     pool_max_lifetime: int = 0  # seconds, 0 = unlimited
     pool_ping_interval: int = 60  # seconds idle before a connection is pinged
 
-    # Network and statements
-    connect_timeout: float = 20.0  # seconds
-    retry_count: int = 0
-    retry_delay: int = 1  # seconds
+    # Network and statements. None = the value in the wallet's tnsnames.ora, or
+    # the driver default (20 seconds, no retries, 1 second)
+    connect_timeout: float | None = None  # seconds
+    retry_count: int | None = None
+    retry_delay: int | None = None  # seconds
     call_timeout: int = 0  # ms per database round trip, 0 = unlimited
     statement_cache_size: int | None = None  # None = driver default
     fetch_decimals: bool | None = None  # True = NUMBER as decimal.Decimal
@@ -238,6 +265,8 @@ class OracleDBConfig:
     def __post_init__(self):
         object.__setattr__(self, "connection_method", self.connection_method.lower())
         object.__setattr__(self, "protocol", self.protocol.lower())
+        if self.wallet_dir:
+            object.__setattr__(self, "wallet_dir", os.path.expanduser(self.wallet_dir))
         self._validate()
 
     @classmethod
@@ -250,14 +279,20 @@ class OracleDBConfig:
         .env file.
 
         Args:
-            env_file: Optional .env file whose values win over the environment
+            env_file: Optional .env file, read instead of the default one. Its
+                values win over the environment
             **overrides: Field values that win over everything else
         """
-        env: dict[str, str | None] = {**_default_env(), **os.environ}
-        if env_file is not None:
-            if not os.path.isfile(os.path.expanduser(env_file)):
+        env: dict[str, str | None]
+        if env_file is None:
+            env = {**_default_env(), **os.environ}
+        else:
+            # The default file may describe another database: a value missing
+            # here must not come from there
+            path = os.path.expanduser(env_file)
+            if not os.path.isfile(path):
                 raise OracleDBConfigError(f"Environment file not found: {env_file}")
-            env.update(dotenv_values(env_file))
+            env = {**os.environ, **dotenv_values(path)}
 
         values: dict[str, Any] = {}
         for name, (variable, convert) in _ENV_FIELDS.items():
@@ -290,10 +325,10 @@ class OracleDBConfig:
         if self.connection_method == "mtls":
             if not (self.dsn and self.wallet_dir):
                 raise OracleDBConfigError("mTLS connection requires DB_DSN and DB_WALLET_DIR")
-            if not self.wallet_password:
-                raise OracleDBConfigError("mTLS connection requires DB_WALLET_PASSWORD")
             if not os.path.isdir(self.wallet_dir):
                 raise OracleDBConfigError(f"Wallet directory not found: {self.wallet_dir}")
+            if "wallet_password" not in self.pool_options:
+                _check_wallet_password(self.wallet_dir, self.wallet_password)
         if not 0 <= self.min_pool_size <= self.max_pool_size or self.max_pool_size < 1:
             raise OracleDBConfigError("Pool sizes must satisfy 0 <= min <= max and max >= 1")
 
@@ -330,10 +365,14 @@ class OracleDBConfig:
             "timeout": self.pool_timeout,
             "max_lifetime_session": self.pool_max_lifetime,
             "ping_interval": self.pool_ping_interval,
-            "tcp_connect_timeout": self.connect_timeout,
-            "retry_count": self.retry_count,
-            "retry_delay": self.retry_delay,
         }
+        for name, value in (
+            ("tcp_connect_timeout", self.connect_timeout),
+            ("retry_count", self.retry_count),
+            ("retry_delay", self.retry_delay),
+        ):
+            if value is not None:
+                arguments[name] = value
         # A token replaces the credentials: DB_USER and DB_PASSWORD, which may
         # still be in the environment, belong to a different login
         if not self.uses_token:
@@ -359,6 +398,15 @@ class OracleDBConfig:
                 wallet_password=self.wallet_password,
             )
         arguments.update(self.pool_options)
+
+        if method == "mtls":
+            _check_wallet_password(arguments["wallet_location"], arguments["wallet_password"])
+            if _DESCRIPTOR_OPTIONS & set(arguments) and "params" not in arguments:
+                # With dsn, the driver lets tnsnames.ora win over the arguments.
+                # With params, the arguments win
+                params = oracledb.PoolParams(config_dir=arguments["config_dir"])
+                params.parse_connect_string(arguments.pop("dsn"))
+                arguments["params"] = params
         return arguments
 
     def fetch_arguments(self) -> dict[str, Any]:
@@ -369,6 +417,22 @@ class OracleDBConfig:
         if self.fetch_decimals is not None:
             arguments["fetch_decimals"] = self.fetch_decimals
         return arguments
+
+    def output_type_handler(self, cursor: Any, metadata: Any) -> Any:
+        """
+        Fetch LOBs as str/bytes, and numbers as ``fetch_decimals`` says.
+
+        The library sets it on its own cursors, because the driver ignores
+        ``fetch_arguments()`` when the same SQL has already run on the
+        connection with other options. Set it as ``outputtypehandler`` to get
+        the same types from a cursor of yours.
+        """
+        fetch_type = _LOB_FETCH_TYPES.get(metadata.type_code)
+        if metadata.type_code is oracledb.DB_TYPE_NUMBER and self.fetch_decimals is not None:
+            fetch_type = decimal.Decimal if self.fetch_decimals else oracledb.DB_TYPE_NUMBER
+        if fetch_type is None:
+            return None
+        return cursor.var(fetch_type, arraysize=cursor.arraysize)
 
 
 def _resolve_config(
@@ -584,6 +648,15 @@ def _return_dicts(cursor: Any) -> None:
     cursor.rowfactory = lambda *values: dict(zip(columns, values))
 
 
+def _own_statement(query: Any, purpose: str) -> Any:
+    # Data frames and pipelines go wrong with a cached statement that has
+    # already fetched LOBs or numbers in another way, and an output type handler
+    # does not help: data frames ignore it, and with it a pipeline can wait
+    # forever (oracledb 26.2). A text that nothing else uses avoids the problem.
+    # type(query) also covers t-strings
+    return query + type(query)(f" /* {purpose} */")
+
+
 def _convert_dataframe(frame: Any, output: str) -> Any:
     if output == "oracledb":
         return frame
@@ -599,6 +672,30 @@ def _convert_dataframe(frame: Any, output: str) -> Any:
 def _check_dataframe_output(output: str) -> None:
     if output not in {"oracledb", "pyarrow", "pandas"}:
         raise OracleDBQueryError(f"Invalid output: {output!r} (use oracledb, pyarrow or pandas)")
+
+
+def _new_pool(create_pool: Any, config: OracleDBConfig, method: str) -> Any:
+    try:
+        return create_pool(**config.pool_arguments(method))
+    except (TypeError, ValueError) as e:
+        raise OracleDBConfigError(f"Invalid connection settings: {e}") from e
+
+
+# Settings that would otherwise follow a connection to its next user
+_CONNECTION_SETTINGS = ("autocommit", "call_timeout", "inputtypehandler", "outputtypehandler")
+
+
+def _save_settings(connection: Any) -> dict[str, Any]:
+    return {name: getattr(connection, name) for name in _CONNECTION_SETTINGS}
+
+
+def _restore_settings(connection: Any, settings: Mapping[str, Any]) -> None:
+    try:
+        for name, value in settings.items():
+            setattr(connection, name, value)
+    except oracledb.Error as e:
+        # Closed by the caller, or lost: the pool will not use it again
+        logger.debug("Connection settings not restored: %s", e)
 
 
 def _pool_stats(pool: Any) -> dict[str, int]:
@@ -649,6 +746,8 @@ class _Operations:
         with self._session() as connection:
             try:
                 with connection.cursor() as cursor:
+                    if connection.outputtypehandler is None:
+                        cursor.outputtypehandler = self.config.output_type_handler
                     yield connection, cursor
             except oracledb.Error as e:
                 raise _wrap_error(e, context) from e
@@ -718,7 +817,7 @@ class _Operations:
         _check_dataframe_output(output)
         with self._cursor("Query execution failed") as (connection, _):
             frame = connection.fetch_df_all(
-                query, params, fetch_decimals=self.config.fetch_decimals
+                _own_statement(query, "data frame"), params, fetch_decimals=self.config.fetch_decimals
             )
         return _convert_dataframe(frame, output)
 
@@ -1066,7 +1165,7 @@ class OracleDBLib(_Operations):
             pool = None
             try:
                 logger.info("Connecting to Oracle Database using %s...", method)
-                pool = oracledb.create_pool(**self.config.pool_arguments(method))
+                pool = _new_pool(oracledb.create_pool, self.config, method)
                 # create_pool() connects in the background and does not report
                 # failures, so check with a real connection
                 with pool.acquire() as connection:
@@ -1091,7 +1190,11 @@ class OracleDBLib(_Operations):
         Context manager for safe database connection handling.
 
         The connection always goes back to the pool. Nothing is committed
-        automatically: call ``commit()``, or use ``transaction()``.
+        automatically: call ``commit()``, or use ``transaction()``. Changes to
+        autocommit, call_timeout and the type handlers end with the block.
+
+        Your own cursors return LOB objects: read them inside the block, or set
+        ``cursor.outputtypehandler = db.config.output_type_handler``.
 
         Raises:
             OracleDBError: If no connection is available, or for any driver
@@ -1110,7 +1213,9 @@ class OracleDBLib(_Operations):
             connection = self.pool.acquire()
         except oracledb.Error as e:
             raise _wrap_error(e, "Database connection error", OracleDBConnectionError) from e
+        settings: dict[str, Any] = {}
         try:
+            settings = _save_settings(connection)
             if self.config.call_timeout > 0:
                 connection.call_timeout = self.config.call_timeout
             yield connection
@@ -1123,6 +1228,7 @@ class OracleDBLib(_Operations):
                 raise _wrap_error(e, "Database connection error") from e
             raise
         finally:
+            _restore_settings(connection, settings)
             _close_quietly(connection)
 
     def _session(self):
@@ -1145,6 +1251,7 @@ class OracleDBLib(_Operations):
             ...     tx.create('movements', {'account_id': 1, 'amount': -50})
         """
         with self.get_connection() as connection:
+            connection.autocommit = False  # a session_callback may have set it
             tx = OracleDBTransaction(self.config, connection)
             try:
                 yield tx
@@ -1189,8 +1296,13 @@ class OracleDBLib(_Operations):
         names = [_dictionary_name(name) for name in _columns(columns)]
         options = {} if batch_size is None else {"batch_size": batch_size}
 
-        with self._cursor("Bulk load failed") as (connection, _):
-            schema = parts[0] if len(parts) == 2 else connection.username.upper()
+        with self._cursor("Bulk load failed") as (connection, cursor):
+            if len(parts) == 2:
+                schema = parts[0]
+            elif connection.username:
+                schema = connection.username.upper()
+            else:  # with a token the driver may not know the user name
+                schema = cursor.execute("SELECT USER FROM dual").fetchone()[0]
             connection.direct_path_load(schema, parts[-1], names, data, **options)
 
     def get_connection_info(self) -> dict[str, str]:

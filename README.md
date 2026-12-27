@@ -53,8 +53,10 @@ The library provides a unified and Pythonic interface for managing connections, 
 ## 📦 Installation
 
 ```bash
-pip install git+https://github.com/frasal-test/oracle-db-lib.git
+pip install git+https://github.com/frasal-test/oracle-db-lib.git@v2.1.0
 ```
+
+Without `@v2.1.0` you get the latest code of the `main` branch.
 
 Or copy `oracle_db_lib.py` into your project (and `oracle_db_async.py` for asyncio), then:
 
@@ -62,7 +64,7 @@ Or copy `oracle_db_lib.py` into your project (and `oracle_db_async.py` for async
 pip install -r requirements.txt
 ```
 
-Requires **Python 3.10+**, **oracledb 26.2+** and **python-dotenv 1.2.5+**.
+Requires **Python 3.10+**, **oracledb 26.2+** and **python-dotenv 1.2.4+**.
 `fetch_dataframe()` also needs `pandas` and `pyarrow` for its default output.
 
 Run the tests (no database needed) with `pip install pytest` and `pytest tests`.
@@ -100,6 +102,7 @@ DB_PROTOCOL=tcps
 # --- mTLS (wallet-based) ---
 DB_DSN=myadb_tp
 DB_WALLET_DIR=/path/to/Wallet_myadb/
+# Not needed if the key in ewallet.pem is not encrypted
 DB_WALLET_PASSWORD=MyWalletPassword
 
 # --- Connection method ---
@@ -124,13 +127,17 @@ accepts mTLS, TLS connections are refused by the listener.
 | `DB_POOL_WAIT_TIMEOUT` | `0` | Milliseconds to wait for a free connection (`0` = forever) |
 | `DB_POOL_MAX_LIFETIME` | `0` | Seconds after which a connection is replaced (`0` = never) |
 | `DB_POOL_PING_INTERVAL` | `60` | Idle seconds after which a connection is checked before use |
-| `DB_CONNECT_TIMEOUT` | `20` | Seconds to wait for the network connection |
-| `DB_RETRY_COUNT` / `DB_RETRY_DELAY` | `0` / `1` | Connection retries, and seconds between them |
+| `DB_CONNECT_TIMEOUT` | wallet, or `20` | Seconds to wait for the network connection |
+| `DB_RETRY_COUNT` / `DB_RETRY_DELAY` | wallet, or `0` / `1` | Connection retries, and seconds between them |
 | `DB_CALL_TIMEOUT` | `0` | Milliseconds allowed for each database round trip (`0` = no limit) |
 | `DB_STATEMENT_CACHE_SIZE` | driver default | Statements cached per connection |
 | `DB_FETCH_DECIMALS` | driver default | `true` returns `NUMBER` as `decimal.Decimal`, without rounding |
 
 `DB_POOL_TIMEOUT` is how many seconds an **idle** connection is kept, not a query timeout.
+
+With mTLS, timeout and retries that you do not set come from the wallet's `tnsnames.ora`. Oracle
+Cloud wallets usually ask for 20 retries, 3 seconds apart: if the database is unreachable, the
+constructor can wait for a minute or more. Set `DB_RETRY_COUNT=0` to fail at once.
 
 > 💡 **Tip:**
 > If you set `DB_CONNECTION_METHOD=auto`, the library will:
@@ -216,6 +223,7 @@ The connection is tested at once, so a wrong configuration fails here and not at
 db = OracleDBLib(max_pool_size=10, call_timeout=5000)
 
 # A second database in the same process
+# (this file replaces the default .env, so it must be complete)
 other = OracleDBLib(env_file="reporting.env")
 
 # Any other argument of oracledb.create_pool(), such as token authentication
@@ -470,7 +478,7 @@ are the same, so most calls need no change.
 1. Check that the project uses **Python 3.10+**.
 2. Compare the methods of your local copy with [API.md](API.md): a copy may have been customized.
 3. Install v2 and update the project's dependency file:
-   `pip install git+https://github.com/frasal-test/oracle-db-lib.git`
+   `pip install git+https://github.com/frasal-test/oracle-db-lib.git@v2.1.0`
 4. **Remove the old `oracle_db_lib.py` from the project** (keep a copy if it is not under version
    control). Python would import it instead of the installed one, and the project would silently
    stay on v1. If you prefer to copy files, overwrite it with the new one.
@@ -492,11 +500,37 @@ There is no need to move to `AsyncOracleDBLib`, or to rewrite code that works.
 | **Logging is not configured by the library** | To see its messages, call `logging.basicConfig(level=logging.INFO)` in your application |
 | **`update()` and `delete()` require a WHERE clause** | Use `"1 = 1"` to affect every row |
 | **Table and column names are checked** | For aliases (`"USERS u"`), joins or expressions, use `execute_query()` |
-| **`CLOB` and `BLOB` values are `str` and `bytes`**, not LOB objects | Remove calls to `.read()` on them |
+| **`CLOB` and `BLOB` values are `str` and `bytes`** in the results of the library's methods | Remove calls to `.read()` on them. **Keep them for your own cursors**, from `get_connection()` or `tx.connection`: those still return LOB objects, to be read before the connection is released. See [API.md](API.md#get_connection) |
 | **`update()` keeps apart** a column used in both `data` and `where_params`. v1 wrote the WHERE value | Nothing, unless the code worked around it |
 | **Settings moved to `db.config`** | `db.db_user` is `db.config.user`, `db.min_pool_size` is `db.config.min_pool_size`, and so on |
 | **`DB_WALLET_DIR` has no default** | Set it if you use mTLS |
 | **Importing the library does not change `os.environ`** (since 2.0.1). v1 copied the whole `.env` file into it | If your application reads its own variables from `.env`, call `load_dotenv()` itself |
+| **Errors are subclasses of `OracleDBError`** | `except OracleDBError` still works. Replace checks such as `type(e).__name__ == "OracleDBError"` with `isinstance()` |
+| **`get_connection()` does not ping every time**: the pool checks connections idle for `DB_POOL_PING_INTERVAL` seconds | Nothing. Set it to `0` to check every time |
+| **Changes to `autocommit`, `call_timeout` and type handlers end with the `get_connection()` block** (since 2.1.0) | Set them in each block, or use `DB_CALL_TIMEOUT` |
+
+Also worth checking:
+
+* **No limit on the duration of a call**, as in v1. If your copy of v1 set one, for example
+  10 seconds, set `DB_CALL_TIMEOUT=10000`: otherwise the protection is lost without any error.
+* **Services that start before the database.** The constructor now raises, so the process may end
+  and use up the restarts allowed by its manager (`StartLimitBurst` in systemd). Retry in the
+  application, or allow more restarts.
+* **Code that reads the text of errors.** An SQL error on your own cursor still reads
+  `Database connection error: ORA-...`, as in v1, even if the connection is fine. To decide
+  whether to retry, use the exception class, `e.code` and `e.is_recoverable`, not the text.
+* **Settings added to your copy of v1**, such as a complete connect string in a variable of its own,
+  are ignored without a warning. `DB_DSN` also accepts a connect string.
+
+### From 2.0 to 2.1
+
+* `env_file` replaces the default `.env` instead of completing it: values that are missing there
+  only come from environment variables.
+* `DB_CONNECT_TIMEOUT`, `DB_RETRY_COUNT` and `DB_RETRY_DELAY` win over the wallet's
+  `tnsnames.ora`; before, they were ignored if the alias defined them.
+* `config.connect_timeout`, `config.retry_count` and `config.retry_delay` are `None` when not set.
+* Changes made to a connection inside `get_connection()` no longer reach its next user.
+* Wrong `create_pool()` arguments raise `OracleDBConfigError` instead of `TypeError` or `ValueError`.
 
 ---
 

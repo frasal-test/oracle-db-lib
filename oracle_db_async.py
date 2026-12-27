@@ -51,6 +51,8 @@ class _AsyncOperations:
         async with self._session() as connection:
             try:
                 with connection.cursor() as cursor:
+                    if connection.outputtypehandler is None:
+                        cursor.outputtypehandler = self.config.output_type_handler
                     yield connection, cursor
             except oracledb.Error as e:
                 raise _lib._wrap_error(e, context) from e
@@ -95,7 +97,9 @@ class _AsyncOperations:
         _lib._check_dataframe_output(output)
         async with self._cursor("Query execution failed") as (connection, _):
             frame = await connection.fetch_df_all(
-                query, params, fetch_decimals=self.config.fetch_decimals
+                _lib._own_statement(query, "data frame"),
+                params,
+                fetch_decimals=self.config.fetch_decimals,
             )
         return _lib._convert_dataframe(frame, output)
 
@@ -297,7 +301,7 @@ class AsyncOracleDBLib(_AsyncOperations):
             pool = None
             try:
                 logger.info("Connecting to Oracle Database using %s...", method)
-                pool = oracledb.create_pool_async(**self.config.pool_arguments(method))
+                pool = _lib._new_pool(oracledb.create_pool_async, self.config, method)
                 async with pool.acquire() as connection:
                     await connection.ping()
             except oracledb.Error as e:
@@ -324,7 +328,9 @@ class AsyncOracleDBLib(_AsyncOperations):
             connection = await self.pool.acquire()
         except oracledb.Error as e:
             raise _lib._wrap_error(e, "Database connection error", OracleDBConnectionError) from e
+        settings: dict[str, Any] = {}
         try:
+            settings = _lib._save_settings(connection)
             if self.config.call_timeout > 0:
                 connection.call_timeout = self.config.call_timeout
             yield connection
@@ -337,6 +343,7 @@ class AsyncOracleDBLib(_AsyncOperations):
                 raise _lib._wrap_error(e, "Database connection error") from e
             raise
         finally:
+            _lib._restore_settings(connection, settings)
             await _close_quietly(connection)
 
     def _session(self):
@@ -349,6 +356,7 @@ class AsyncOracleDBLib(_AsyncOperations):
     async def transaction(self) -> AsyncIterator[AsyncOracleDBTransaction]:
         """Run several operations as one: commit at the end, roll back on error"""
         async with self.get_connection() as connection:
+            connection.autocommit = False  # a session_callback may have set it
             tx = AsyncOracleDBTransaction(self.config, connection)
             try:
                 yield tx
@@ -374,7 +382,9 @@ class AsyncOracleDBLib(_AsyncOperations):
         pipeline = oracledb.create_pipeline()
         for query in queries:
             sql, params = (query, None) if isinstance(query, str) else query
-            pipeline.add_fetchall(sql, params, **self.config.fetch_arguments())
+            pipeline.add_fetchall(
+                _lib._own_statement(sql, "pipeline"), params, **self.config.fetch_arguments()
+            )
         if not pipeline.operations:
             return []
         async with self._cursor("Pipeline execution failed") as (connection, _):

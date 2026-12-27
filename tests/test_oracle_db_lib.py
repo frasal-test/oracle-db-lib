@@ -5,12 +5,15 @@ validation are the real ones.
 """
 
 import asyncio
+import decimal
 import inspect
 import logging
 import os
 import shutil
 import subprocess
 import sys
+import time
+from types import SimpleNamespace
 
 import oracledb
 import pytest
@@ -40,6 +43,8 @@ class FakeCursor:
         self.description = None
         self.rowcount = 0
         self.rowfactory = None
+        self.outputtypehandler = None
+        server.cursors.append(self)
 
     def __enter__(self):
         return self
@@ -55,13 +60,15 @@ class FakeCursor:
             self.description = [(name,) for name in self.server.columns]
         else:
             self.rowcount = 1
+        return self
 
     def executemany(self, sql, rows, **options):
         self.server.log.append(("executemany", sql, rows, options))
         self.rowcount = len(rows)
 
     def fetchall(self):
-        return [self.rowfactory(*row) for row in self.server.rows]
+        make_row = self.rowfactory or (lambda *values: values)
+        return [make_row(*row) for row in self.server.rows]
 
     def fetchone(self):
         rows = self.fetchall()
@@ -84,7 +91,9 @@ class FakeCursor:
 
 class FakeConnection:
     username = "app"
+    autocommit = False
     call_timeout = 0
+    inputtypehandler = outputtypehandler = None
 
     def __init__(self, server):
         self.server = server
@@ -123,6 +132,8 @@ class FakeServer:
 
     def __init__(self):
         self.log, self.columns, self.rows = [], ["ID"], [(1,)]
+        self.cursors = []
+        self.connection = None  # set it to get the same connection every time
         self.error = None
         self.fail_methods = {}
         self.busy, self.opened, self.min, self.max = 0, 1, 1, 5
@@ -130,7 +141,8 @@ class FakeServer:
 
     def create_pool(self, **arguments):
         # The real PoolParams rejects unknown or badly typed arguments
-        oracledb.PoolParams(**{k: v for k, v in arguments.items() if k != "dsn"})
+        create_only = {"dsn", "params"}
+        oracledb.PoolParams(**{k: v for k, v in arguments.items() if k not in create_only})
         self.attempts.append(arguments)
         return self
 
@@ -139,7 +151,7 @@ class FakeServer:
         if method in self.fail_methods:
             raise self.fail_methods[method]
         self.busy += 1
-        return FakeConnection(self)
+        return self.connection or FakeConnection(self)
 
     def close(self, force=False):
         self.log.append(("close pool", force))
@@ -207,6 +219,25 @@ def test_two_files_in_one_process(tmp_path):
     users = [OracleDBConfig.from_env(tmp_path / f"{name}.env").user for name in ("alice", "bob")]
     assert users == ["alice", "bob"]
     assert dict(os.environ) == before
+
+
+def test_env_file_is_not_completed_by_the_default_file(monkeypatch, tmp_path):
+    """The missing DB_HOST would be the host of another database."""
+    monkeypatch.setattr(lib, "_default_env", lambda: {"DB_HOST": "other", "DB_SERVICE": "s"})
+    path = tmp_path / "x.env"
+    path.write_text("DB_USER=u\nDB_PASSWORD=p\n")
+    assert OracleDBConfig.from_env(path).host is None
+    assert OracleDBConfig.from_env(user="u", password="p").host == "other"
+
+
+def test_home_directory_in_paths(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    (tmp_path / "x.env").write_text("DB_USER=u\nDB_PASSWORD=p\nDB_DSN=d\nDB_WALLET_DIR=~/w\n")
+    (tmp_path / "w").mkdir()
+    config = OracleDBConfig.from_env("~/x.env")
+    assert (config.user, config.wallet_dir) == ("u", str(tmp_path / "w"))
+    assert config.has_mtls
 
 
 def _run_copy(tmp_path, module_env, cwd_env, **variables):
@@ -304,6 +335,59 @@ def test_mtls_alias_is_read_from_the_wallet_directory(tmp_path):
     assert info.value.code == "DPY-6005"
 
 
+ALIAS = ("mydb = (DESCRIPTION=(RETRY_COUNT=3)(RETRY_DELAY=1)(TRANSPORT_CONNECT_TIMEOUT=7)"
+         "(ADDRESS=(PROTOCOL=tcp)(HOST=127.0.0.1)(PORT=1))(CONNECT_DATA=(SERVICE_NAME=s)))")
+
+
+def _mtls(wallet, **settings):
+    return dict(user="u", password="p", dsn="mydb", wallet_dir=str(wallet),
+                connection_method="mtls", **settings)
+
+
+def test_settings_win_over_the_wallet_alias(tmp_path):
+    """Real driver: with the alias alone, three retries take three seconds."""
+    (tmp_path / "tnsnames.ora").write_text(ALIAS)
+    start = time.monotonic()
+    with pytest.raises(OracleDBConnectionError) as info:
+        OracleDBLib(**_mtls(tmp_path, retry_count=0))
+    assert info.value.code == "DPY-6005"
+    assert time.monotonic() - start < 2
+
+    # Only the given setting changes
+    arguments = OracleDBConfig(**_mtls(tmp_path, retry_count=0)).pool_arguments("mtls")
+    params = arguments.pop("params")
+    params.set(**arguments)
+    assert (params.retry_count, params.retry_delay, params.tcp_connect_timeout) == (0, 1, 7)
+
+
+def test_wallet_alias_is_used_when_nothing_is_set(tmp_path):
+    arguments = OracleDBConfig(**_mtls(tmp_path)).pool_arguments("mtls")
+    assert arguments["dsn"] == "mydb"
+    assert not {"retry_count", "retry_delay", "tcp_connect_timeout"} & set(arguments)
+
+
+def test_wallet_password_is_needed_only_for_an_encrypted_key(server, tmp_path):
+    pem = tmp_path / "ewallet.pem"
+    pem.write_text("-----BEGIN PRIVATE KEY-----")
+    OracleDBLib(**_mtls(tmp_path))
+    pem.write_text("-----BEGIN ENCRYPTED PRIVATE KEY-----")
+    OracleDBLib(**_mtls(tmp_path, wallet_password="w"))
+    OracleDBLib(**_mtls(tmp_path, pool_options={"wallet_password": "w"}))
+    for method in ("mtls", "auto"):
+        with pytest.raises(OracleDBConfigError, match="DB_WALLET_PASSWORD"):
+            OracleDBLib(**{**_mtls(tmp_path), "connection_method": method})
+
+
+@pytest.mark.parametrize("wrong", [{"pool_options": {"foo": 1}}, {"port": "abc"}])
+def test_wrong_driver_arguments_are_configuration_errors(wrong):
+    """Real driver, which raises TypeError and ValueError."""
+    settings = {**TLS, "host": "127.0.0.1", **wrong}
+    with pytest.raises(OracleDBConfigError, match="Invalid connection settings"):
+        OracleDBLib(**settings)
+    with pytest.raises(OracleDBConfigError, match="Invalid connection settings"):
+        asyncio.run(AsyncOracleDBLib(**settings).open())
+
+
 def test_import_leaves_root_logger_alone():
     assert "basicConfig" not in inspect.getsource(lib)
     assert any(isinstance(h, logging.NullHandler) for h in lib.logger.handlers)
@@ -320,6 +404,39 @@ def test_query_returns_dicts_and_fetches_lobs_as_text(db, server):
     assert db.execute_single_query("SELECT 1 FROM t")["ID"] == 1
     assert list(db.stream("SELECT 1 FROM t"))[1]["NOTE"] == "b"
     assert server.busy == 0
+
+
+@pytest.mark.parametrize("fetch_decimals, number", [
+    (None, None), (True, decimal.Decimal), (False, oracledb.DB_TYPE_NUMBER)])
+def test_types_do_not_depend_on_the_statement_cache(server, fetch_decimals, number):
+    """fetch_lobs and fetch_decimals are ignored for a statement in the cache."""
+    db = OracleDBLib(**TLS, fetch_decimals=fetch_decimals)
+    db.execute_query("SELECT 1 FROM t")
+    handler = server.cursors[-1].outputtypehandler
+    cursor = SimpleNamespace(arraysize=5, var=lambda kind, arraysize: (kind, arraysize))
+
+    def fetched_as(type_code):
+        result = handler(cursor, SimpleNamespace(type_code=type_code))
+        return result and result[0]
+
+    assert fetched_as(oracledb.DB_TYPE_CLOB) is oracledb.DB_TYPE_LONG
+    assert fetched_as(oracledb.DB_TYPE_NCLOB) is oracledb.DB_TYPE_LONG_NVARCHAR
+    assert fetched_as(oracledb.DB_TYPE_BLOB) is oracledb.DB_TYPE_LONG_RAW
+    assert fetched_as(oracledb.DB_TYPE_NUMBER) is number
+    assert fetched_as(oracledb.DB_TYPE_VARCHAR) is None
+
+
+def test_a_handler_set_on_the_connection_is_kept(db, server):
+    with db.transaction() as tx:
+        tx.connection.outputtypehandler = "mine"
+        tx.read("t")
+    assert server.cursors[-1].outputtypehandler is None
+
+
+def test_dataframe_never_reuses_a_cached_statement(db, server):
+    server.connection = FakeConnection(server)
+    server.connection.fetch_df_all = lambda query, *_, **__: query
+    assert db.fetch_dataframe("SELECT 1 FROM t", output="oracledb") != "SELECT 1 FROM t"
 
 
 def test_query_without_result_set(db):
@@ -420,7 +537,50 @@ def test_bulk_load(db, server):
     assert server.log[0] == ("load", ("HR", "My.T", ["A"], [(1,)]), {"batch_size": 5})
 
 
+def test_bulk_load_when_the_driver_does_not_know_the_user(db, server):
+    server.connection = FakeConnection(server)
+    server.connection.username = None
+    server.rows = [("TOKEN_USER",)]
+    db.bulk_load("t", [{"a": 1}])
+    assert server.log[1][1][:2] == ("TOKEN_USER", "T")
+
+
 # Transactions and errors
+
+
+CHANGED = dict(autocommit=True, call_timeout=60000, inputtypehandler=len, outputtypehandler=len)
+
+
+def test_connection_settings_do_not_reach_the_next_user(db, server):
+    connection = server.connection = FakeConnection(server)
+    connection.call_timeout = 5  # as a session_callback may do
+
+    def settings():
+        return {name: getattr(connection, name) for name in CHANGED}
+
+    before = settings()
+    with db.get_connection() as conn:
+        vars(conn).update(CHANGED)
+    assert settings() == before
+    with pytest.raises(ValueError), db.get_connection() as conn:
+        vars(conn).update(CHANGED)
+        raise ValueError
+    assert settings() == before
+
+
+def test_transaction_is_never_in_autocommit(db, server):
+    server.connection = FakeConnection(server)
+    server.connection.autocommit = True
+    with db.transaction() as tx:
+        assert tx.connection.autocommit is False
+
+
+def test_connection_closed_by_the_caller():
+    class Closed:
+        def __setattr__(self, name, value):
+            raise driver_error("DPY-1001: not connected to database", cls=oracledb.InterfaceError)
+
+    lib._restore_settings(Closed(), CHANGED)
 
 
 def test_transaction_commits_once(db, server):
@@ -519,7 +679,7 @@ class AsyncFakeConnection(FakeConnection):
 class AsyncFakeServer(FakeServer):
     def acquire(self):
         self.busy += 1
-        return AsyncFakeConnection(self)
+        return self.connection or AsyncFakeConnection(self)
 
     close = _async(FakeServer.close)
 
@@ -544,6 +704,25 @@ def test_async(monkeypatch):
                     raise ValueError
             assert server.names() == ["rollback", "release"]
             assert (await db.health_check())["healthy"] is True
+
+            connection = server.connection = AsyncFakeConnection(server)
+            async with db.get_connection() as conn:
+                vars(conn).update(CHANGED)
+            assert not any(getattr(connection, name) for name in CHANGED)
+            await db.read("t")
+            assert server.cursors[-1].outputtypehandler == db.config.output_type_handler
+            connection.autocommit = True
+            async with db.transaction() as tx:
+                assert tx.connection.autocommit is False
+
+            # The real driver hangs with a handler and a cached statement
+            async def run_pipeline(pipeline):
+                assert connection.outputtypehandler is None
+                assert pipeline.operations[0].statement != "SELECT 1 FROM t"
+                return [SimpleNamespace(columns=[SimpleNamespace(name="ID")], rows=[(1,)])]
+
+            connection.run_pipeline = run_pipeline
+            assert await db.execute_queries(["SELECT 1 FROM t"]) == [[{"ID": 1}]]
         assert server.busy == 0
 
     asyncio.run(main())

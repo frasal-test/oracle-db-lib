@@ -62,7 +62,8 @@ The signatures below are those of the synchronous class; the asyncio ones are th
 **Common rules**
 
 * Rows are dictionaries. Oracle returns unquoted names in upper case: `row["NAME"]`.
-* `CLOB` and `BLOB` values are `str` and `bytes`.
+* `CLOB` and `BLOB` columns are returned as `str` and `bytes`. This does not cover cursors of your
+  own (see `get_connection()`) or the results of `call_function()`.
 * Outside `transaction()`, every write is committed on its own.
 * `params` are bound, so they are safe for user input. `where_clause`, `order_by` and `query`
   are SQL text: never build them from user input. Table and column names are checked.
@@ -105,6 +106,22 @@ with db.get_connection() as conn:
     with conn.cursor() as cursor:
         cursor.execute("ALTER SESSION SET NLS_LANGUAGE = ITALIAN")
 ```
+
+Changes to `autocommit`, `call_timeout`, `inputtypehandler` and `outputtypehandler` end with the
+block. Other session changes, such as `current_schema`, stay on the connection: undo them yourself.
+
+Cursors created here, or from `tx.connection`, return `CLOB` and `BLOB` as LOB objects: call
+`.read()` **inside** the block. If the same SQL has already run on that connection through the
+library, the driver may return `str` or `bytes` instead. To always get those:
+
+```python
+with db.get_connection() as conn, conn.cursor() as cursor:
+    cursor.outputtypehandler = db.config.output_type_handler
+    text, = cursor.execute("SELECT NOTE FROM DOCUMENTS WHERE ID = :id", {"id": 1}).fetchone()
+```
+
+A driver error in the block is raised as `Database connection error: ORA-...`, even when only the
+SQL is wrong: rely on the exception class and on `code`, not on the text.
 
 ### `get_connection_info() -> dict`
 
@@ -289,9 +306,9 @@ Immutable settings, with secrets hidden from `repr()`. Every field can also be p
 | `port` | `DB_PORT` | `1522` | TLS: port |
 | `service` | `DB_SERVICE` | | TLS: service name |
 | `protocol` | `DB_PROTOCOL` | `tcps` | `tcp` is unencrypted: local databases only |
-| `dsn` | `DB_DSN` | | mTLS: alias in the wallet's `tnsnames.ora` |
+| `dsn` | `DB_DSN` | | mTLS: alias in the wallet's `tnsnames.ora`, or a connect string |
 | `wallet_dir` | `DB_WALLET_DIR` | | mTLS: unzipped wallet folder |
-| `wallet_password` | `DB_WALLET_PASSWORD` | | mTLS: wallet password |
+| `wallet_password` | `DB_WALLET_PASSWORD` | | mTLS: wallet password, needed only if the key in `ewallet.pem` is encrypted |
 | `min_pool_size` | `DB_MIN_POOL_SIZE` | `1` | Connections always open |
 | `max_pool_size` | `DB_MAX_POOL_SIZE` | `5` | Maximum connections |
 | `pool_increment` | `DB_POOL_INCREMENT` | `1` | Connections added at a time |
@@ -299,13 +316,16 @@ Immutable settings, with secrets hidden from `repr()`. Every field can also be p
 | `pool_wait_timeout` | `DB_POOL_WAIT_TIMEOUT` | `0` | Milliseconds to wait for a free connection, `0` = forever |
 | `pool_max_lifetime` | `DB_POOL_MAX_LIFETIME` | `0` | Seconds before a connection is replaced, `0` = never |
 | `pool_ping_interval` | `DB_POOL_PING_INTERVAL` | `60` | Idle seconds before a connection is checked |
-| `connect_timeout` | `DB_CONNECT_TIMEOUT` | `20` | Seconds to wait for the network |
-| `retry_count` | `DB_RETRY_COUNT` | `0` | Connection retries |
-| `retry_delay` | `DB_RETRY_DELAY` | `1` | Seconds between retries |
+| `connect_timeout` | `DB_CONNECT_TIMEOUT` | wallet, or `20` | Seconds to wait for the network |
+| `retry_count` | `DB_RETRY_COUNT` | wallet, or `0` | Connection retries |
+| `retry_delay` | `DB_RETRY_DELAY` | wallet, or `1` | Seconds between retries |
 | `call_timeout` | `DB_CALL_TIMEOUT` | `0` | Milliseconds per database round trip, `0` = no limit |
 | `statement_cache_size` | `DB_STATEMENT_CACHE_SIZE` | driver default | Statements cached per connection |
 | `fetch_decimals` | `DB_FETCH_DECIMALS` | driver default | `true`: `NUMBER` as `decimal.Decimal` |
 | `pool_options` | | `{}` | Other arguments of `oracledb.create_pool()` |
+
+With mTLS, `connect_timeout`, `retry_count` and `retry_delay` come from the wallet's `tnsnames.ora` unless you set
+them: a value of yours wins over the alias. The fields are `None` when not set.
 
 With `access_token`, `token_auth` or `extra_auth_params` in `pool_options`, `user` and `password`
 are not sent. If the token needs a user name, put `user` in `pool_options` too.
@@ -314,8 +334,11 @@ are not sent. If the token needs a user name, put `user` in `pool_options` too.
 
 Precedence, from the strongest: `overrides`, `env_file`, environment variables, the default `.env`.
 
+`env_file` replaces the default `.env`: a value missing from it can come from the environment
+variables, but never from the default file.
+
 Other members, used by the library itself: `methods()`, `pool_arguments(method)`,
-`fetch_arguments()`, `has_tls`, `has_mtls` and `uses_token`.
+`fetch_arguments()`, `output_type_handler`, `has_tls`, `has_mtls` and `uses_token`.
 
 ## Errors
 
@@ -323,7 +346,7 @@ All are subclasses of `OracleDBError`, and the driver exception is in `__cause__
 
 | Exception | When |
 | --- | --- |
-| `OracleDBConfigError` | Missing or invalid settings |
+| `OracleDBConfigError` | Missing or invalid settings, or wrong `create_pool()` arguments |
 | `OracleDBConnectionError` | Database unreachable, or connection lost |
 | `OracleDBTimeoutError` | Call timeout, or no free connection in time (also a connection error) |
 | `OracleDBQueryError` | SQL or PL/SQL error, or invalid arguments |
