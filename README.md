@@ -461,17 +461,40 @@ async with AsyncOracleDBLib() as db:
 
 ## ⬆️ Upgrading from v1
 
-Existing calls keep working. These behaviours changed:
+v1 was a single `oracle_db_lib.py` file copied into each project. Method names and parameters
+are the same, so most calls need no change.
 
-* **TLS is now really used.** v1 opened an unencrypted TCP connection. For a local
-  database without TLS, set `DB_PROTOCOL=tcp`.
-* **Logging is no longer configured by the library.** To see its messages, call
-  `logging.basicConfig(level=logging.INFO)` in your application.
-* **Table and column names are checked.** `read("USERS u")` or an expression in place of a
-  name is refused: use `execute_query()`.
-* **`update()` and `delete()` require a WHERE clause**; use `"1 = 1"` for every row.
-* **`CLOB`/`BLOB` values are `str`/`bytes`**, not LOB objects.
-* **`update()` no longer mixes up** a column used in both `data` and `where_params`.
+### Steps
+
+1. Check that the project uses **Python 3.10+**.
+2. Compare the methods of your local copy with [API.md](API.md): a copy may have been customized.
+3. Install v2 and update the project's dependency file:
+   `pip install git+https://github.com/frasal-test/oracle-db-lib.git`
+4. **Remove the old `oracle_db_lib.py` from the project** (keep a copy if it is not under version
+   control). Python would import it instead of the installed one, and the project would silently
+   stay on v1. If you prefer to copy files, overwrite it with the new one.
+5. Go through the table below, then run the project's tests.
+6. Check the connection, without writing to the database:
+
+   ```bash
+   python -c "from oracle_db_lib import OracleDBLib; print(OracleDBLib().health_check()['healthy'])"
+   ```
+
+There is no need to move to `AsyncOracleDBLib`, or to rewrite code that works.
+
+### What changed
+
+| Change | What to do |
+| --- | --- |
+| **TLS is now really used.** v1 opened an unencrypted TCP connection | For a local database without TLS, set `DB_PROTOCOL=tcp` |
+| **The connection is tested by the constructor**, which raises if the database is unreachable. v1 could fail at the first query | Handle `OracleDBError` where the object is created |
+| **Logging is not configured by the library** | To see its messages, call `logging.basicConfig(level=logging.INFO)` in your application |
+| **`update()` and `delete()` require a WHERE clause** | Use `"1 = 1"` to affect every row |
+| **Table and column names are checked** | For aliases (`"USERS u"`), joins or expressions, use `execute_query()` |
+| **`CLOB` and `BLOB` values are `str` and `bytes`**, not LOB objects | Remove calls to `.read()` on them |
+| **`update()` keeps apart** a column used in both `data` and `where_params`. v1 wrote the WHERE value | Nothing, unless the code worked around it |
+| **Settings moved to `db.config`** | `db.db_user` is `db.config.user`, `db.min_pool_size` is `db.config.min_pool_size`, and so on |
+| **`DB_WALLET_DIR` has no default** | Set it if you use mTLS |
 
 ---
 
